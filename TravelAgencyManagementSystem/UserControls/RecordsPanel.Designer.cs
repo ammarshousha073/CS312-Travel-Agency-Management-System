@@ -144,8 +144,9 @@ partial class RecordsPanel
         searchTextBox.Dock = DockStyle.Top;
         searchTextBox.Font = new Font("Segoe UI", 11F);
         searchTextBox.BorderStyle = BorderStyle.FixedSingle;
-        searchTextBox.PlaceholderText = "Search sample records...";
+        searchTextBox.PlaceholderText = "Search records...";
         searchTextBox.AccessibleName = "Search";
+        searchTextBox.MaxLength = 100;
         searchTextBox.Name = "searchTextBox";
         searchTextBox.TextChanged += Filters_Changed;
         groupPanel.Dock = DockStyle.Fill;
@@ -193,7 +194,7 @@ partial class RecordsPanel
         tableTitleLabel.Text = "Records";
         recordsGrid.Dock = DockStyle.Fill;
         recordsGrid.Name = "recordsGrid";
-        recordsGrid.AccessibleName = "Sample records";
+        recordsGrid.AccessibleName = "Records";
         recordsGrid.SelectionChanged += RecordsGrid_SelectionChanged;
         recordsGrid.CellFormatting += RecordsGrid_CellFormatting;
         recordsGrid.CellDoubleClick += RecordsGrid_CellDoubleClick;
@@ -230,7 +231,7 @@ partial class RecordsPanel
         previewLabel.TextAlign = ContentAlignment.BottomLeft;
         previewLabel.Font = new Font("Segoe UI", 9F);
         previewLabel.ForeColor = Color.FromArgb(113, 128, 150);
-        previewLabel.Text = "Sample records · Changes are not saved in this GUI preview";
+        previewLabel.Text = "SQL Server records";
         previewLabel.Margin = new Padding(0);
 
         AutoScaleDimensions = new SizeF(96F, 96F);

@@ -1,10 +1,16 @@
-# CS312 implementation evidence
+# CS312 ADO.NET implementation evidence
 
-| Requirement | Actual implementation | Source file | Status |
-| --- | --- | --- | --- |
-| Windows Forms | Login and Dashboard, navigation across six management modules, shared grid and filters, reusable input dialogs. | [Login Designer](TravelAgencyManagementSystem/Forms/LoginForm.Designer.cs), [main navigation](TravelAgencyManagementSystem/Forms/MainForm.cs), [records Designer](TravelAgencyManagementSystem/UserControls/RecordsPanel.Designer.cs) | Complete by source inspection |
-| Event handling | Sign-in and navigation clicks, filters, grid double-click, record actions and dialog saves. Selection changes recalculate booking totals and payment balances. | [Records panel](TravelAgencyManagementSystem/UserControls/RecordsPanel.cs), [record dialog](TravelAgencyManagementSystem/Forms/Dialogs/RecordDialog.cs), [bookings](TravelAgencyManagementSystem/UserControls/BookingsControl.cs), [payments](TravelAgencyManagementSystem/UserControls/PaymentsControl.cs) | Complete by source inspection |
-| GDI+ graphics | Paint handlers and OnPaint overrides use Graphics, Pen, and Brush with DrawLine, DrawRectangle, FillRectangle, and FillEllipse. The branding illustration uses TranslateTransform and RotateTransform. | [Dashboard](TravelAgencyManagementSystem/UserControls/DashboardControl.cs), [brand panel](TravelAgencyManagementSystem/UserControls/TravelBrandPanel.cs), and the charts below | Complete by source inspection |
-| Visualization | Dashboard booking line chart and monthly revenue bar chart with custom markers, guides, and labels. | [Bookings chart](TravelAgencyManagementSystem/UserControls/BookingsChart.cs), [revenue chart](TravelAgencyManagementSystem/UserControls/RevenueChart.cs), [dashboard Designer](TravelAgencyManagementSystem/UserControls/DashboardControl.Designer.cs) | Complete by source inspection |
+| Requirement | Source |
+|---|---|
+| SQL schema, PK/FK, constraints, indexes and seed | `Database/CreateTables.sql`, `Database/InsertSampleData.sql` |
+| ADO.NET configuration, connection and disposal | `App.config`, `Data/Db.cs`: `OpenAsync`, `TryOpenAsync` |
+| Connected reads and scalar values | `Db.ReadStringsAsync`, `Db.ScalarAsync`, `AgencyStore.GetClientAsync` |
+| Writes, keys and affected rows | `AgencyStore.SaveClientAsync`, `SaveTripAsync`, `DeleteClientAsync`, `DeleteTripAsync` |
+| Parameterized search and SQL filtering | `AgencyStore.SearchClientsAsync`, `SearchTripsAsync`, `Db.With`, `WithSearch` |
+| Disconnected data, binding, grid selection and refresh | `Db.FillAsync`, `RecordsPanel.BindTable`, `SelectedId`, `ClientsControl.RefreshAsync` |
+| Editing and validation | `ClientsControl.ShowClientAsync`, `AgencyStore.SaveClientAsync`, `CreateBookingAsync`, `RegisterPaymentAsync` |
+| Exceptions and user feedback | `Forms/UiOperation.cs`: `RunAsync` |
+| Transactions | `Data/ReservationService.cs`: `CreateBookingAsync`, `CancelBookingAsync`, `RegisterPaymentAsync`; `Db.SafeRollback` |
+| Reports and statistics | `Data/ReportService.cs`: `LoadDashboardAsync`, `GenerateReportAsync` |
 
-The GDI+ code uses FillEllipse for markers. Source inspection did not find direct calls to DrawEllipse or DrawImage.
+Application paths above are relative to the `TravelAgencyManagementSystem` project. Single result sets use DataTable. The application has no multi-table DataSet workflow. See [TEST_REPORT.md](TEST_REPORT.md) for execution evidence.

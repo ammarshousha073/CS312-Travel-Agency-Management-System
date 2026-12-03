@@ -1,48 +1,55 @@
 # Travel Agency Management System
 
-A Windows desktop application for managing trips, clients, bookings, and payments. Developed by Group 41 for CS312 — Modern Development Tools at Misr University for Science and Technology (MUST).
+CS312 – Modern Development Tools. This Windows desktop application manages trips, clients, bookings, payments, accounts, and operating reports.
 
-## Modules
+## Requirements
 
-| Module | Function |
-| --- | --- |
-| Login | Creates the first administrator on an empty database and signs in existing users. |
-| Dashboard | Displays summary cards, booking trends, and monthly revenue. |
-| Trips | Creates, edits, and cancels trips. |
-| Clients | Creates, edits, and deactivates client records. |
-| Bookings | Creates and cancels reservations and calculates totals from the trip and traveler count. |
-| Payments | Records receipts and shows booking balances. |
-| Reports | Generates date-range summaries and ranks popular destinations. |
-| Users | Lets administrators manage user accounts, roles, and active status. |
+- Windows with the .NET 8 Desktop Runtime.
+- The .NET 8 SDK or a compatible SDK for command-line builds. For Visual Studio, install the .NET desktop development workload.
+- SQL Server Express or another SQL Server instance, with Windows authentication and access to the application database. Use SSMS or sqlcmd to run the setup scripts.
 
-Shared record screens use DataGridView, search, and filters. Dialogs handle save actions and display validation and operation errors.
+## Set up the database
 
-## Technology and structure
+Run these scripts in order on the instance configured in the application. Use an account allowed to create the database and its schema. From PowerShell in the repository root, for a local SQL Server Express instance:
 
-The project uses C#, .NET 8 Windows Forms, GDI+ through System.Drawing, and MongoDB.Driver 3.13.0.
+```powershell
+sqlcmd -S '.\SQLEXPRESS' -E -C -b -i Database/CreateDatabase.sql
+sqlcmd -S '.\SQLEXPRESS' -E -C -b -i Database/CreateTables.sql
+sqlcmd -S '.\SQLEXPRESS' -E -C -b -i Database/InsertSampleData.sql
+```
 
-- [Solution](TravelAgencyManagementSystem.sln) — entry point for Visual Studio.
-- [Application project](TravelAgencyManagementSystem/TravelAgencyManagementSystem.csproj) — Windows target and NuGet dependency.
-- [Forms](TravelAgencyManagementSystem/Forms/) — login, navigation, dialogs, Designer files, and form resources.
-- [UserControls](TravelAgencyManagementSystem/UserControls/) — feature screens, shared record controls, and custom charts.
-- [Data](TravelAgencyManagementSystem/Data/) — MongoDB access, models, reservations, reports, and user services.
-- [Styling](TravelAgencyManagementSystem/Styling/) — shared application theme.
+The third step is optional. It inserts demo clients, trips, bookings, and payments with fixed dates for historical reporting. For a live booking demo, create a trip with a future departure. Table creation refuses to overwrite an existing agency schema. The sample script requires empty agency records and can be skipped entirely.
 
-## GDI+ visualization
+The main project reads the `TravelAgencyDB` connection string in `TravelAgencyManagementSystem/App.config`. The default targets `.\SQLEXPRESS` and uses Windows authentication. For a different instance, edit `Server` and rebuild. For LocalDB, use `Server=(localdb)\MSSQLLocalDB` and run the setup scripts on that same instance. The development connection trusts the local SQL Server certificate. For a deployment with a trusted certificate, configure certificate validation and grant the application identity access only to its database. Keep credentials out of source control.
 
-The Dashboard shows bookings in a line chart with circular markers and monthly revenue in a bar chart. The login branding draws an illustration using translation and rotation. See the [implementation evidence](CS312_EVIDENCE.md) for drawing APIs and source references.
+## Build and run
 
-## Run locally
+```powershell
+dotnet restore TravelAgencyManagementSystem.sln
+dotnet build TravelAgencyManagementSystem.sln -c Release --no-restore
+dotnet run --project TravelAgencyManagementSystem/TravelAgencyManagementSystem.csproj -c Release --no-build
+```
 
-1. On Windows, install Visual Studio with the **.NET desktop development** workload and support for the .NET 8 Windows target. Install the .NET 8 Desktop Runtime if needed.
-2. Install MongoDB Community Server locally. If installed as a Windows service, check it with **Get-Service -Name MongoDB**. Start a stopped service from elevated PowerShell with **Start-Service -Name MongoDB**.
-3. Open **TravelAgencyManagementSystem.sln** and press **F5**. Visual Studio restores the NuGet dependency.
-4. Select **Sign in**. On an empty database, the app prompts you to create the first administrator. Enter a username, email, and password of 12–256 characters, then sign in.
+In Visual Studio, open the root solution and run the Windows Forms project. On an empty Users table, select **Sign in** to create the first administrator, then sign in with the credentials you chose. Passwords must be 12–256 characters and are stored as salted PBKDF2-SHA256 hashes. The sample script creates no accounts.
 
-To build from the solution directory, run **dotnet build TravelAgencyManagementSystem.sln -c Release**.
+## Data model and access
 
-## Database configuration and limitations
+| Table | Key and relationships |
+|---|---|
+| Users | `UserId` PK, unique username and email, role and active status |
+| Clients | `ClientId` PK, unique email |
+| Trips | `TripId` PK, departure date, price, capacity and available seats |
+| Bookings | `BookingId` PK, `ClientId` and `TripId` FKs, booking number, amounts and status |
+| Payments | `PaymentId` PK, `BookingId` FK, receipt, amount, method and timestamp |
 
-The application connects to **mongodb://localhost:27017** and uses **TravelAgencyDB**. The endpoint is set in [AgencyStore.cs](TravelAgencyManagementSystem/Data/AgencyStore.cs). The connection string carries no credentials. The first administrator is created at runtime. Passwords are stored as salted PBKDF2-SHA256 hashes.
+The `Database` directory owns setup. In the application, `Forms` and `UserControls` contain WinForms and GDI+ UI. `Data/Db.cs` centralizes ADO.NET connections, typed parameters, readers, scalar queries, write commands and disconnected table loading. The partial `AgencyStore` separates account, reservation and report operations. Sources are disposable, and nullable SQL values are handled at the data boundary.
 
-The application assumes a trusted local MongoDB instance. Keep its listener on loopback. Local processes with access to an unauthenticated instance can bypass application roles. Standalone MongoDB operations spanning multiple collections can temporarily expose intermediate states after an interruption until application recovery runs.
+- **CRUD.** Users can add, read and edit clients and trips according to their role. Unreferenced records can be deleted. Referenced clients are deactivated, and a referenced trip can be cancelled when it has no active bookings. Booking changes use the cancellation workflow. Payments are registered and viewed, with no edit, deletion or refund workflow.
+- **Search and grid.** SQL-backed search and filters use typed parameters. `SqlDataAdapter.Fill` loads a `DataTable`, which the shared record grid displays through `BindingSource`. The grid selects records by their SQL keys and screens reload after successful saves.
+- **Transactions.** Booking creation and seat updates, cancellation and seat restoration, and payment and balance updates run in SQL transactions. A failed operation rolls back the related writes.
+- **Reports.** The dashboard and date-range report use SQL aggregates. Booking counts and destination rankings cover all bookings in scope, including cancelled bookings. Revenue uses recorded payments.
+- **Validation.** The application checks required input, field formats, roles, dates, capacity and balances. SQL constraints enforce key relationships and uniqueness. The UI maps connection, constraint and validation errors to user messages.
+
+## Troubleshooting and verification
+
+If the application cannot connect, check the SQL Server service, instance name, Windows login permissions and database name. If it reports missing tables, run setup on the configured instance using the order above. If setup reports existing tables, verify the existing schema before continuing. For details of the Release build, isolated SQL tests, application tests and remaining checks, see [TEST_REPORT.md](TEST_REPORT.md).

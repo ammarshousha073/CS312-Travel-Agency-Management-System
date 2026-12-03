@@ -22,10 +22,15 @@ public partial class ReportsControl : UserControl
         AppTheme.StyleGrid(destinationsGrid);
         destinationsGrid.RowTemplate.Height = 32;
         destinationsGrid.ColumnHeadersHeight = 34;
-        destinationsGrid.Columns.Add("Destination", "Destination");
-        destinationsGrid.Columns.Add("Bookings", "Bookings");
-        destinationsGrid.Columns.Add("Share", "Share of bookings");
-        destinationsGrid.Columns[0].FillWeight = 170;
+        // Bound to the DataTable returned by the GROUP BY destination query.
+        destinationsGrid.AutoGenerateColumns = false;
+        destinationsGrid.Columns.Add(new DataGridViewTextBoxColumn
+            { Name = "Destination", DataPropertyName = "Destination", HeaderText = "Destination", FillWeight = 170 });
+        destinationsGrid.Columns.Add(new DataGridViewTextBoxColumn
+            { Name = "Bookings", DataPropertyName = "Bookings", HeaderText = "Bookings" });
+        var share = new DataGridViewTextBoxColumn { Name = "Share", DataPropertyName = "Share", HeaderText = "Share of bookings" };
+        share.DefaultCellStyle.Format = "P0";
+        destinationsGrid.Columns.Add(share);
     }
 
     internal Task<bool> RefreshAsync() => UiOperation.RunAsync(this, async () =>
@@ -41,10 +46,7 @@ public partial class ReportsControl : UserControl
 
         revenueChart.SetRevenue(report.Months.Select(month => (month.Month.ToString("MMM yy"), month.Revenue)).ToArray());
         bookingsChart.SetBookings(report.Months.Select(month => (month.Month.ToString("MMM yy"), month.Bookings)).ToArray());
-        destinationsGrid.Rows.Clear();
-        foreach (var destination in report.Destinations)
-            destinationsGrid.Rows.Add(destination.Name, destination.Bookings.ToString("N0"),
-                ((decimal)destination.Bookings / report.Bookings).ToString("P0"));
+        destinationsGrid.DataSource = report.Destinations;
         destinationsGrid.ClearSelection();
         previewLabel.Text = report.Bookings == 0 && report.Revenue == 0
             ? "No bookings or payments in this date range."

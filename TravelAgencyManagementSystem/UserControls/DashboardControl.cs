@@ -11,30 +11,24 @@ public partial class DashboardControl : UserControl
         InitializeComponent();
         ShowMetrics("—", "—", "—", "—");
         revenueChart.Visible = false;
-        sampleDataLabel.Text = "Loading local MongoDB records…";
+        sampleDataLabel.Text = "Loading SQL Server records…";
         ConfigureBookingsTable();
     }
 
     internal Task<bool> RefreshAsync() => UiOperation.RunAsync(this, async () =>
     {
-        var countsTask = AgencyStore.Current.CountRecordsAsync();
-        var reservationsTask = AgencyStore.Current.LoadReservationsAsync();
-        await Task.WhenAll(countsTask, reservationsTask);
+        // Counts and revenue come from ExecuteScalar (COUNT / SUM); recent bookings from SqlDataAdapter.
+        var summary = await AgencyStore.Current.LoadDashboardAsync();
         if (IsDisposed)
             return;
 
-        var counts = await countsTask;
-        var snapshot = await reservationsTask;
-        ShowMetrics(counts.Trips.ToString("N0"), counts.Clients.ToString("N0"),
-            snapshot.Bookings.Count.ToString("N0"), $"EGP {snapshot.Revenue:N2}");
-        bookingsGrid.Rows.Clear();
-        foreach (var row in snapshot.Bookings.Take(6))
-            bookingsGrid.Rows.Add(row.Booking.BookingNumber, row.Client, row.Destination,
-                row.Departure?.ToString("dd MMM yyyy") ?? "Unknown", row.Booking.Status);
+        ShowMetrics(summary.Trips.ToString("N0"), summary.Clients.ToString("N0"),
+            summary.Bookings.ToString("N0"), $"EGP {summary.Revenue:N2}");
+        bookingsGrid.DataSource = summary.RecentBookings;
         bookingsGrid.ClearSelection();
-        revenueChart.SetRevenue(snapshot.MonthlyRevenue(DateTime.Today));
+        revenueChart.SetRevenue(summary.MonthlyRevenue);
         revenueChart.Visible = true;
-        sampleDataLabel.Text = snapshot.Bookings.Count == 0 ? "No bookings recorded yet." : "Local MongoDB records";
+        sampleDataLabel.Text = summary.Bookings == 0 ? "No bookings recorded yet." : "SQL Server records";
     });
 
     private void ShowMetrics(string trips, string clients, string bookings, string revenue)
@@ -60,17 +54,25 @@ public partial class DashboardControl : UserControl
         AppTheme.StyleGrid(bookingsGrid);
         bookingsGrid.RowTemplate.Height = 39;
         bookingsGrid.ColumnHeadersHeight = 38;
-        bookingsGrid.Columns.Add("BookingId", "Booking ID");
-        bookingsGrid.Columns.Add("Client", "Client");
-        bookingsGrid.Columns.Add("Destination", "Destination");
-        bookingsGrid.Columns.Add("Departure", "Departure");
-        bookingsGrid.Columns.Add("Status", "Status");
+        bookingsGrid.AutoGenerateColumns = false;
+        AddBoundColumn("BookingNumber", "Booking ID");
+        AddBoundColumn("Client", "Client");
+        AddBoundColumn("Destination", "Destination");
+        AddBoundColumn("DepartureDate", "Departure").DefaultCellStyle.Format = "dd MMM yyyy";
+        AddBoundColumn("Status", "Status");
         bookingsGrid.Columns[0].FillWeight = 85;
         bookingsGrid.Columns[1].FillWeight = 125;
         bookingsGrid.Columns[2].FillWeight = 105;
         bookingsGrid.Columns[3].FillWeight = 100;
         bookingsGrid.Columns[4].FillWeight = 95;
         bookingsGrid.ClearSelection();
+    }
+
+    private DataGridViewColumn AddBoundColumn(string field, string header)
+    {
+        var column = new DataGridViewTextBoxColumn { Name = field, DataPropertyName = field, HeaderText = header };
+        bookingsGrid.Columns.Add(column);
+        return column;
     }
 
     private void BookingsGrid_CellFormatting(object? sender, DataGridViewCellFormattingEventArgs e)

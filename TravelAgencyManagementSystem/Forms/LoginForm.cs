@@ -9,7 +9,7 @@ public partial class LoginForm : Form
     {
         InitializeComponent();
         ApplyTheme();
-        previewLabel.Text = "Local MongoDB sign-in";
+        previewLabel.Text = "SQL Server sign-in";
     }
 
     private void ApplyTheme()

@@ -174,7 +174,7 @@ partial class LoginForm
         usernameTextBox.Font = new Font("Segoe UI", 11F);
         usernameTextBox.Location = new Point(15, 13);
         usernameTextBox.Size = new Size(422, 25);
-        usernameTextBox.PlaceholderText = "Enter your username";
+        usernameTextBox.PlaceholderText = "Enter your username or email";
         usernameTextBox.AccessibleName = "Username";
         usernameTextBox.TabIndex = 0;
         usernameTextBox.Enter += InputTextBox_FocusChanged;

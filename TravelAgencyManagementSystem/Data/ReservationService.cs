@@ -1,5 +1,5 @@
-using MongoDB.Bson;
-using MongoDB.Driver;
+using System.Data;
+using Microsoft.Data.SqlClient;
 
 namespace TravelAgencyManagementSystem.Data;
 
@@ -7,248 +7,297 @@ internal sealed partial class AgencyStore
 {
     public static IReadOnlyList<string> PaymentMethods { get; } = Array.AsReadOnly(new[] { "Cash", "Card", "Bank transfer" });
 
-    public async Task<Booking> CreateBookingAsync(ObjectId actor, ObjectId requestId, ObjectId clientId, ObjectId tripId,
-        DateTime date, int travelers, string requests)
+    // ------------------------------------------------------------------ Bookings
+
+    public Task<DataTable> SearchBookingsAsync(string search, string? destination, string? status)
+    {
+        const string sql = """
+            SELECT b.BookingId, b.BookingNumber, c.FullName AS Client, t.Destination, b.BookingDate,
+                   b.Travelers, b.TotalAmount, b.PaidAmount, b.RemainingAmount, b.Status,
+                   t.DepartureDate, b.SpecialRequests,
+                   CASE WHEN b.PaidAmount = 0 THEN N'Unpaid'
+                        WHEN b.RemainingAmount = 0 THEN N'Paid' ELSE N'Partial' END AS PaymentStatus
+            FROM Bookings AS b
+            JOIN Clients AS c ON c.ClientId = b.ClientId
+            JOIN Trips   AS t ON t.TripId   = b.TripId
+            WHERE (@Search = N'' OR b.BookingNumber LIKE @Pattern OR c.FullName LIKE @Pattern
+                   OR t.Destination LIKE @Pattern)
+              AND (@Destination IS NULL OR t.Destination = @Destination)
+              AND (@Status IS NULL OR b.Status = @Status)
+            ORDER BY b.BookingDate DESC, b.BookingId DESC;
+            """;
+        return Db.FillAsync(sql, command => command.WithSearch(search)
+            .With("@Destination", SqlDbType.NVarChar, destination, 100)
+            .With("@Status", SqlDbType.NVarChar, status, 10));
+    }
+
+    /// <summary>
+    /// Creates a booking and reserves its seats in ONE transaction:
+    /// INSERT into Bookings and UPDATE of Trips.AvailableSeats use the same connection and transaction.
+    /// Commit() runs only if both succeed; any failure calls Rollback(), so seats and bookings never disagree.
+    /// </summary>
+    public async Task<string> CreateBookingAsync(int actor, int clientId, int tripId, DateTime date, int travelers, string requests)
     {
         await RequireManagementAsync(actor);
-        if (requestId == ObjectId.Empty || travelers <= 0)
+        if (travelers <= 0)
             throw new ArgumentException("Enter a positive traveler count.");
-        date = DateTime.SpecifyKind(date.Date, DateTimeKind.Utc);
         requests = requests.Trim();
+        if (requests.Length > 500)
+            throw new ArgumentException("Special requests must be 500 characters or fewer.");
 
-        await RecoverSeatChangesAsync();
-        var previous = await Bookings.Find(x => x.Id == requestId).FirstOrDefaultAsync();
-        if (previous is not null)
-            return VerifyBookingRequest(previous, clientId, tripId, date, travelers, requests);
-
-        if (!await Clients.Find(x => x.Id == clientId && x.Status == "Active").AnyAsync())
-            throw new ArgumentException("Select an active client.");
-        var trip = await Trips.Find(x => x.Id == tripId).FirstOrDefaultAsync()
-            ?? throw new ArgumentException("Select an existing trip.");
-        if (trip.Status != "Open" || trip.DepartureDate.Date < DateTime.Today || trip.AvailableSeats < travelers)
-            throw new InvalidOperationException("The trip is unavailable or has insufficient seats.");
-        if (date > trip.DepartureDate.Date)
-            throw new ArgumentException("The booking date must be on or before departure.");
-
-        var total = trip.Price * travelers;
-        var booking = new Booking
+        await using var connection = await Db.OpenAsync();
+        using var transaction = connection.BeginTransaction();
+        try
         {
-            Id = requestId, BookingNumber = $"BK-{requestId}", ClientId = clientId, TripId = tripId,
-            BookingDate = date, Travelers = travelers, TotalAmount = total, RemainingAmount = total,
-            Status = total == 0 ? "Confirmed" : "Pending", SpecialRequests = requests
-        };
+            // 1. The client must exist and be active.
+            await using (var command = new SqlCommand(
+                "SELECT COUNT(*) FROM Clients WHERE ClientId = @ClientId AND Status = N'Active';", connection, transaction)
+                .With("@ClientId", SqlDbType.Int, clientId))
+            {
+                if ((int)(await command.ExecuteScalarAsync())! == 0)
+                    throw new ArgumentException("Select an active client.");
+            }
 
-        booking.SeatOperationId = ObjectId.GenerateNewId();
-        var work = new SeatChange { OperationId = booking.SeatOperationId, Booking = booking };
-        var staged = await Trips.UpdateOneAsync(x => x.Id == tripId && x.PendingSeats == null &&
-            x.Status == "Open" && x.AvailableSeats >= travelers && x.Price == trip.Price &&
-            x.DepartureDate == trip.DepartureDate, Builders<Trip>.Update.Set(x => x.PendingSeats, work));
-        if (staged.MatchedCount == 0)
-            throw new InvalidOperationException("The trip changed while booking. Refresh and retry.");
+            // 2. Lock the trip row so no other booking can take the same seats before we commit.
+            decimal price;
+            await using (var command = new SqlCommand("""
+                SELECT Price, AvailableSeats, Status, DepartureDate
+                FROM Trips WITH (UPDLOCK, ROWLOCK) WHERE TripId = @TripId;
+                """, connection, transaction).With("@TripId", SqlDbType.Int, tripId))
+            await using (var reader = await command.ExecuteReaderAsync())
+            {
+                if (!await reader.ReadAsync())
+                    throw new ArgumentException("Select an existing trip.");
+                price = reader.GetDecimal(0);
+                var status = reader.GetString(2);
+                var departure = reader.GetDateTime(3);
+                if (status != "Open" || departure < DateTime.Today)
+                    throw new InvalidOperationException("The trip is not open for booking or has already departed.");
+                if (date.Date > departure)
+                    throw new ArgumentException("The booking date must be on or before departure.");
+            }
 
-        await CompleteSeatChangeAsync(tripId, work);
-        return VerifyBookingRequest(await Bookings.Find(x => x.Id == requestId).FirstAsync(),
-            clientId, tripId, date, travelers, requests);
+            // 3. INSERT the booking. BookingNumber is generated by SQL Server from the identity value.
+            var total = price * travelers;
+            string bookingNumber;
+            await using (var command = new SqlCommand("""
+                INSERT INTO Bookings (ClientId, TripId, BookingDate, Travelers, TotalAmount, PaidAmount,
+                                      RemainingAmount, Status, SpecialRequests)
+                OUTPUT INSERTED.BookingNumber
+                VALUES (@ClientId, @TripId, @BookingDate, @Travelers, @Total, 0, @Total, @Status, @SpecialRequests);
+                """, connection, transaction))
+            {
+                command.With("@ClientId", SqlDbType.Int, clientId)
+                    .With("@TripId", SqlDbType.Int, tripId)
+                    .With("@BookingDate", SqlDbType.Date, date.Date)
+                    .With("@Travelers", SqlDbType.Int, travelers)
+                    .With("@Total", SqlDbType.Decimal, total)
+                    .With("@Status", SqlDbType.NVarChar, total == 0 ? "Confirmed" : "Pending", 10)
+                    .With("@SpecialRequests", SqlDbType.NVarChar, Db.Optional(requests), 500);
+                bookingNumber = (string)(await command.ExecuteScalarAsync())!;
+            }
+
+            // 4. UPDATE the trip seats on the same connection and transaction.
+            //    The seat check is part of the UPDATE: if too few seats are left, 0 rows change,
+            //    we throw, and Rollback() also removes the booking inserted in step 3.
+            await using (var command = new SqlCommand("""
+                UPDATE Trips
+                SET AvailableSeats = AvailableSeats - @Travelers,
+                    Status = CASE WHEN AvailableSeats - @Travelers = 0 THEN N'Full' ELSE Status END,
+                    UpdatedAt = SYSUTCDATETIME()
+                WHERE TripId = @TripId AND AvailableSeats >= @Travelers;
+                """, connection, transaction))
+            {
+                command.With("@Travelers", SqlDbType.Int, travelers).With("@TripId", SqlDbType.Int, tripId);
+                if (await command.ExecuteNonQueryAsync() != 1)
+                    throw new InvalidOperationException(
+                        "Not enough seats are left on this trip. The booking was rolled back and nothing was saved.");
+            }
+
+            transaction.Commit();
+            return bookingNumber;
+        }
+        catch
+        {
+            transaction.SafeRollback();
+            throw;
+        }
     }
 
-    private static Booking VerifyBookingRequest(Booking booking, ObjectId clientId, ObjectId tripId,
-        DateTime date, int travelers, string requests)
-    {
-        if (booking.ClientId != clientId || booking.TripId != tripId || booking.BookingDate != date ||
-            booking.Travelers != travelers || booking.SpecialRequests != requests)
-            throw new InvalidOperationException("This request already saved a booking. Reopen the list to review it.");
-        return booking;
-    }
-
-    public async Task CancelBookingAsync(ObjectId actor, ObjectId bookingId)
+    /// <summary>
+    /// Cancels an unpaid booking and returns its seats in one transaction (soft delete:
+    /// the booking row stays with Status = Cancelled so the history is kept).
+    /// </summary>
+    public async Task CancelBookingAsync(int actor, int bookingId)
     {
         await RequireManagementAsync(actor);
-        await RecoverReservationsAsync();
-        var booking = await Bookings.Find(x => x.Id == bookingId).FirstOrDefaultAsync()
-            ?? throw new ArgumentException("The booking no longer exists.");
-        if (booking.Status == "Cancelled")
-            return;
-        if (booking.PaidAmount != 0)
-            throw new InvalidOperationException("This booking has recorded payments and cannot be cancelled here.");
-
-        var work = new SeatChange { OperationId = ObjectId.GenerateNewId(), Booking = booking, Cancel = true };
-        var staged = await Trips.UpdateOneAsync(x => x.Id == booking.TripId && x.PendingSeats == null &&
-            x.AvailableSeats <= x.Capacity - booking.Travelers, Builders<Trip>.Update.Set(x => x.PendingSeats, work));
-        if (staged.MatchedCount == 0)
+        await using var connection = await Db.OpenAsync();
+        using var transaction = connection.BeginTransaction();
+        try
         {
-            await RecoverSeatChangesAsync();
-            if (await Bookings.Find(x => x.Id == bookingId && x.Status == "Cancelled").AnyAsync())
-                return;
-            throw new InvalidOperationException("Could not release the reserved seats. Refresh the booking and retry.");
-        }
+            int tripId, travelers;
+            await using (var command = new SqlCommand("""
+                SELECT TripId, Travelers, PaidAmount, Status
+                FROM Bookings WITH (UPDLOCK, ROWLOCK) WHERE BookingId = @BookingId;
+                """, connection, transaction).With("@BookingId", SqlDbType.Int, bookingId))
+            await using (var reader = await command.ExecuteReaderAsync())
+            {
+                if (!await reader.ReadAsync())
+                    throw new ArgumentException("The booking no longer exists.");
+                tripId = reader.GetInt32(0);
+                travelers = reader.GetInt32(1);
+                var paid = reader.GetDecimal(2);
+                var status = reader.GetString(3);
+                if (status == "Cancelled")
+                    return;
+                if (paid != 0)
+                    throw new InvalidOperationException("This booking has recorded payments and cannot be cancelled here.");
+            }
 
-        await CompleteSeatChangeAsync(booking.TripId, work);
-        if (!await Bookings.Find(x => x.Id == bookingId && x.Status == "Cancelled").AnyAsync())
-            throw new InvalidOperationException("A payment was recorded before cancellation. The booking remains active.");
+            await using (var command = new SqlCommand("""
+                UPDATE Bookings SET Status = N'Cancelled', UpdatedAt = SYSUTCDATETIME()
+                WHERE BookingId = @BookingId AND Status <> N'Cancelled' AND PaidAmount = 0;
+                """, connection, transaction).With("@BookingId", SqlDbType.Int, bookingId))
+            {
+                if (await command.ExecuteNonQueryAsync() != 1)
+                    throw new InvalidOperationException("The booking changed. Refresh and retry.");
+            }
+
+            await using (var command = new SqlCommand("""
+                UPDATE Trips
+                SET AvailableSeats = AvailableSeats + @Travelers,
+                    Status = CASE WHEN Status = N'Full' THEN N'Open' ELSE Status END,
+                    UpdatedAt = SYSUTCDATETIME()
+                WHERE TripId = @TripId;
+                """, connection, transaction))
+            {
+                command.With("@Travelers", SqlDbType.Int, travelers).With("@TripId", SqlDbType.Int, tripId);
+                if (await command.ExecuteNonQueryAsync() != 1)
+                    throw new InvalidOperationException("The booked trip no longer exists.");
+            }
+
+            transaction.Commit();
+        }
+        catch
+        {
+            transaction.SafeRollback();
+            throw;
+        }
     }
 
-    public async Task<Payment> RegisterPaymentAsync(ObjectId actor, ObjectId requestId, ObjectId bookingId,
-        decimal amount, string method)
+    // ------------------------------------------------------------------ Payments
+
+    public Task<DataTable> SearchPaymentsAsync(string search, string? method, string? status)
     {
-        if (!await Users.Find(x => x.Id == actor && x.Status == "Active" &&
-            (x.Role == "Administrator" || x.Role == "Accountant")).AnyAsync())
-            throw new InvalidOperationException("Your account cannot register payments.");
-        if (requestId == ObjectId.Empty || amount <= 0 || decimal.Round(amount, 2) != amount)
+        const string sql = """
+            SELECT p.PaymentId, p.PaymentNumber, b.BookingNumber, c.FullName AS Client, p.Amount,
+                   p.PaymentMethod, p.PaymentDate, p.ReceiptReference, p.Status
+            FROM Payments AS p
+            JOIN Bookings AS b ON b.BookingId = p.BookingId
+            JOIN Clients  AS c ON c.ClientId  = b.ClientId
+            WHERE (@Search = N'' OR p.PaymentNumber LIKE @Pattern OR b.BookingNumber LIKE @Pattern
+                   OR c.FullName LIKE @Pattern OR p.ReceiptReference LIKE @Pattern)
+              AND (@Method IS NULL OR p.PaymentMethod = @Method)
+              AND (@Status IS NULL OR p.Status = @Status)
+            ORDER BY p.PaymentDate DESC, p.PaymentId DESC;
+            """;
+        return Db.FillAsync(sql, command => command.WithSearch(search)
+            .With("@Method", SqlDbType.NVarChar, method, 20)
+            .With("@Status", SqlDbType.NVarChar, status, 10));
+    }
+
+    public async Task<PaymentTotals> LoadPaymentTotalsAsync()
+    {
+        var received = Db.ScalarAsync<decimal>("SELECT SUM(Amount) FROM Payments;");
+        var outstanding = Db.ScalarAsync<decimal>("SELECT SUM(RemainingAmount) FROM Bookings WHERE Status <> N'Cancelled';");
+        return new PaymentTotals(await received, await outstanding);
+    }
+
+    public async Task<List<PayableBooking>> LoadPayableBookingsAsync()
+    {
+        const string sql = """
+            SELECT b.BookingId, b.BookingNumber, c.FullName, b.TotalAmount, b.PaidAmount, b.RemainingAmount
+            FROM Bookings AS b JOIN Clients AS c ON c.ClientId = b.ClientId
+            WHERE b.Status <> N'Cancelled' AND b.RemainingAmount > 0
+            ORDER BY c.FullName, b.BookingId;
+            """;
+        var bookings = new List<PayableBooking>();
+        await using var connection = await Db.OpenAsync();
+        await using var command = new SqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+            bookings.Add(new PayableBooking(reader.GetInt32(0), reader.GetString(1), reader.GetString(2),
+                reader.GetDecimal(3), reader.GetDecimal(4), reader.GetDecimal(5)));
+        return bookings;
+    }
+
+    /// <summary>
+    /// Records a payment and updates the booking balance in ONE transaction
+    /// (INSERT Payments + UPDATE Bookings, then Commit, or Rollback on any error).
+    /// </summary>
+    public async Task<string> RegisterPaymentAsync(int actor, int bookingId, decimal amount, string method)
+    {
+        await RequireRoleAsync(actor, "Your account cannot register payments.", "Administrator", "Accountant");
+        if (amount <= 0 || decimal.Round(amount, 2) != amount)
             throw new ArgumentException("Enter a positive payment amount with up to two decimal places.");
         if (!PaymentMethods.Contains(method))
             throw new ArgumentException("Select a supported payment method.");
 
-        await RecoverReservationsAsync();
-        var booking = await Bookings.Find(x => x.Id == bookingId).FirstOrDefaultAsync()
-            ?? throw new ArgumentException("Select an existing booking.");
-        var previous = await Payments.Find(x => x.Id == requestId).FirstOrDefaultAsync();
-        if (previous is not null)
-            return VerifyPaymentRequest(previous, bookingId, amount, method);
-        if (booking.Status == "Cancelled" || booking.RemainingAmount < amount)
-            throw new InvalidOperationException("The booking is cancelled or the amount exceeds its remaining balance.");
-
-        var remaining = booking.RemainingAmount - amount;
-        var payment = new Payment
-        {
-            Id = requestId, OperationId = ObjectId.GenerateNewId(), PaymentNumber = $"PM-{requestId}", BookingId = bookingId, ClientId = booking.ClientId,
-            Amount = amount, PaymentMethod = method, PaymentDate = DateTime.UtcNow,
-            Status = remaining == 0 ? "Paid" : "Partial", ReceiptReference = $"RC-{requestId}"
-        };
-
-        // Only one writer can apply the balance change. Its receipt travels with that same atomic update.
-        var staged = await Bookings.UpdateOneAsync(x => x.Id == bookingId && x.PendingPayment == null &&
-            x.Status != "Cancelled" && x.PaidAmount == booking.PaidAmount && x.RemainingAmount == booking.RemainingAmount,
-            Builders<Booking>.Update.Set(x => x.PendingPayment, payment).Inc(x => x.PaidAmount, amount)
-                .Set(x => x.RemainingAmount, remaining).Set(x => x.Status, remaining == 0 ? "Confirmed" : "Pending")
-                .Set(x => x.UpdatedAt, DateTime.UtcNow));
-        if (staged.MatchedCount == 0)
-            throw new InvalidOperationException("The booking balance changed. Refresh and retry.");
-        await CompletePaymentAsync(payment);
-        return await Payments.Find(x => x.Id == requestId).FirstAsync();
-    }
-
-    private static Payment VerifyPaymentRequest(Payment payment, ObjectId bookingId, decimal amount, string method)
-    {
-        if (payment.BookingId != bookingId || payment.Amount != amount || payment.PaymentMethod != method)
-            throw new InvalidOperationException("This request already saved a payment. Reopen the list to review it.");
-        return payment;
-    }
-
-    private async Task RecoverReservationsAsync()
-    {
-        await RecoverSeatChangesAsync();
-        var pending = await Bookings.Find(x => x.PendingPayment != null).ToListAsync();
-        foreach (var booking in pending)
-            await CompletePaymentAsync(booking.PendingPayment!);
-    }
-
-    private async Task RecoverSeatChangesAsync()
-    {
-        var pending = await Trips.Find(x => x.PendingSeats != null).ToListAsync();
-        foreach (var trip in pending)
-            await CompleteSeatChangeAsync(trip.Id, trip.PendingSeats!);
-    }
-
-    private async Task CompleteSeatChangeAsync(ObjectId tripId, SeatChange work)
-    {
-        var booking = work.Booking;
-        var change = -booking.Travelers;
-        if (work.Cancel)
-        {
-            // Payment staging and cancellation both check the same booking document.
-            await Bookings.UpdateOneAsync(x => x.Id == booking.Id && x.Status != "Cancelled" &&
-                x.PaidAmount == 0 && x.PendingPayment == null, Builders<Booking>.Update
-                    .Set(x => x.Status, "Cancelled").Set(x => x.CancellationId, work.OperationId)
-                    .Set(x => x.UpdatedAt, DateTime.UtcNow));
-            change = await Bookings.Find(x => x.Id == booking.Id && x.CancellationId == work.OperationId).AnyAsync()
-                ? booking.Travelers : 0;
-        }
-        else
-        {
-            try
-            {
-                await Bookings.InsertOneAsync(booking);
-            }
-            catch (MongoWriteException error) when (error.WriteError.Category == ServerErrorCategory.DuplicateKey)
-            {
-                var saved = await Bookings.Find(x => x.Id == booking.Id).FirstOrDefaultAsync();
-                if (saved is null || saved.ClientId != booking.ClientId || saved.TripId != tripId ||
-                    saved.Travelers != booking.Travelers || saved.BookingDate != booking.BookingDate ||
-                    saved.SpecialRequests != booking.SpecialRequests)
-                {
-                    // No seats have changed yet. Discard a conflicting creation request.
-                    await Trips.UpdateOneAsync(x => x.Id == tripId && x.PendingSeats!.OperationId == work.OperationId,
-                        Builders<Trip>.Update.Unset(x => x.PendingSeats));
-                    throw new InvalidOperationException("The booking request conflicts with an existing record.");
-                }
-                if (saved.SeatOperationId != work.OperationId)
-                    change = 0;
-            }
-        }
-
-        var trip = await Trips.Find(x => x.Id == tripId && x.PendingSeats!.OperationId == work.OperationId)
-            .FirstOrDefaultAsync();
-        if (trip is null)
-            return;
-
-        var seats = trip.AvailableSeats + change;
-        var status = trip.Status == "Cancelled" ? "Cancelled" : seats == 0 ? "Full" : "Open";
-        // Clearing this specific marker and applying the seat change are one atomic write.
-        await Trips.UpdateOneAsync(x => x.Id == tripId && x.PendingSeats!.OperationId == work.OperationId,
-            Builders<Trip>.Update.Set(x => x.AvailableSeats, seats).Set(x => x.Status, status)
-                .Set(x => x.UpdatedAt, DateTime.UtcNow).Unset(x => x.PendingSeats));
-    }
-
-    private async Task CompletePaymentAsync(Payment payment)
-    {
+        await using var connection = await Db.OpenAsync();
+        using var transaction = connection.BeginTransaction();
         try
         {
-            await Payments.InsertOneAsync(payment);
-        }
-        catch (MongoWriteException error) when (error.WriteError.Category == ServerErrorCategory.DuplicateKey)
-        {
-            var saved = await Payments.Find(x => x.Id == payment.Id).FirstOrDefaultAsync();
-            if (saved is null || saved.OperationId != payment.OperationId)
+            decimal remaining;
+            await using (var command = new SqlCommand("""
+                SELECT RemainingAmount, Status FROM Bookings WITH (UPDLOCK, ROWLOCK) WHERE BookingId = @BookingId;
+                """, connection, transaction).With("@BookingId", SqlDbType.Int, bookingId))
+            await using (var reader = await command.ExecuteReaderAsync())
             {
-                // A unique receipt conflict is definitive. Reverse only this attempt's tagged balance change.
-                await Bookings.UpdateOneAsync(x => x.Id == payment.BookingId &&
-                    x.PendingPayment!.Id == payment.Id && x.PendingPayment.OperationId == payment.OperationId,
-                    Builders<Booking>.Update.Inc(x => x.PaidAmount, -payment.Amount)
-                        .Inc(x => x.RemainingAmount, payment.Amount).Set(x => x.Status, "Pending")
-                        .Set(x => x.UpdatedAt, DateTime.UtcNow).Unset(x => x.PendingPayment));
-                if (saved is null)
-                    throw new InvalidOperationException("The receipt number conflicts with an existing receipt.");
-                VerifyPaymentRequest(saved, payment.BookingId, payment.Amount, payment.PaymentMethod);
-                return;
+                if (!await reader.ReadAsync())
+                    throw new ArgumentException("Select an existing booking.");
+                remaining = reader.GetDecimal(0);
+                if (reader.GetString(1) == "Cancelled" || amount > remaining)
+                    throw new InvalidOperationException(
+                        $"The booking is cancelled or the amount exceeds its remaining balance of EGP {remaining:N2}.");
             }
+
+            var after = remaining - amount;
+            string paymentNumber;
+            await using (var command = new SqlCommand("""
+                INSERT INTO Payments (BookingId, Amount, PaymentMethod, PaymentDate, Status)
+                OUTPUT INSERTED.PaymentNumber
+                VALUES (@BookingId, @Amount, @Method, @PaymentDate, @Status);
+                """, connection, transaction))
+            {
+                command.With("@BookingId", SqlDbType.Int, bookingId)
+                    .With("@Amount", SqlDbType.Decimal, amount)
+                    .With("@Method", SqlDbType.NVarChar, method, 20)
+                    .With("@PaymentDate", SqlDbType.DateTime2, DateTime.Now)
+                    .With("@Status", SqlDbType.NVarChar, after == 0 ? "Paid" : "Partial", 10);
+                paymentNumber = (string)(await command.ExecuteScalarAsync())!;
+            }
+
+            await using (var command = new SqlCommand("""
+                UPDATE Bookings
+                SET PaidAmount = PaidAmount + @Amount,
+                    RemainingAmount = RemainingAmount - @Amount,
+                    Status = CASE WHEN RemainingAmount - @Amount = 0 THEN N'Confirmed' ELSE N'Pending' END,
+                    UpdatedAt = SYSUTCDATETIME()
+                WHERE BookingId = @BookingId AND RemainingAmount >= @Amount;
+                """, connection, transaction))
+            {
+                command.With("@Amount", SqlDbType.Decimal, amount).With("@BookingId", SqlDbType.Int, bookingId);
+                if (await command.ExecuteNonQueryAsync() != 1)
+                    throw new InvalidOperationException("The booking balance changed. Refresh and retry.");
+            }
+
+            transaction.Commit();
+            return paymentNumber;
         }
-        await Bookings.UpdateOneAsync(x => x.Id == payment.BookingId && x.PendingPayment!.Id == payment.Id &&
-            x.PendingPayment.OperationId == payment.OperationId,
-            Builders<Booking>.Update.Unset(x => x.PendingPayment));
-    }
-
-    public async Task<ReservationSnapshot> LoadReservationsAsync()
-    {
-        await RecoverReservationsAsync();
-        var bookingsTask = Bookings.Find(FilterDefinition<Booking>.Empty)
-            .SortByDescending(x => x.BookingDate).ThenByDescending(x => x.Id).ToListAsync();
-        var paymentsTask = Payments.Find(FilterDefinition<Payment>.Empty).SortByDescending(x => x.PaymentDate).ToListAsync();
-        var clientsTask = LoadClientsAsync();
-        var tripsTask = Trips.Find(FilterDefinition<Trip>.Empty).ToListAsync();
-        await Task.WhenAll(bookingsTask, paymentsTask, clientsTask, tripsTask);
-
-        var clients = clientsTask.Result.ToDictionary(x => x.Id, x => x.FullName);
-        var trips = tripsTask.Result.ToDictionary(x => x.Id);
-        var numbers = bookingsTask.Result.ToDictionary(x => x.Id, x => x.BookingNumber);
-        var bookings = bookingsTask.Result.Select(booking =>
+        catch
         {
-            var trip = trips.GetValueOrDefault(booking.TripId);
-            return new BookingRow(booking, clients.GetValueOrDefault(booking.ClientId, "Unknown client"),
-                trip?.Destination ?? "Unknown trip", trip?.DepartureDate);
-        }).ToList();
-        var payments = paymentsTask.Result.Select(payment => new PaymentRow(payment,
-            numbers.GetValueOrDefault(payment.BookingId, "Unknown booking"),
-            clients.GetValueOrDefault(payment.ClientId, "Unknown client"))).ToList();
-        return new ReservationSnapshot(bookings, payments);
+            transaction.SafeRollback();
+            throw;
+        }
     }
 }

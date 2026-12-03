@@ -1,15 +1,28 @@
+using System.Data;
 using TravelAgencyManagementSystem.Styling;
 
 namespace TravelAgencyManagementSystem.UserControls;
 
+/// <summary>A grid column bound to a DataTable column (DataPropertyName).</summary>
+internal sealed record GridColumn(string Field, string Header, float Weight = 100, string? Format = null);
+
 public partial class RecordsPanel : UserControl
 {
-    private int groupColumn;
+    // DataTable -> BindingSource -> DataGridView
+    private readonly BindingSource bindingSource = new();
+    private readonly System.Windows.Forms.Timer searchDelay = new() { Interval = 350 };
+    private string keyField = "";
     private string tableTitle = "Records";
+    private string allGroupsText = "All categories";
+    private bool suppressFilterEvents;
+
     public event EventHandler? AddRequested;
     public event EventHandler? EditRequested;
     public event EventHandler? DetailsRequested;
     public event EventHandler? DeleteRequested;
+
+    /// <summary>Runs when the search text or a filter changes. The owner re-queries SQL Server.</summary>
+    internal Func<Task>? FiltersChangedAsync { get; set; }
 
     public RecordsPanel()
     {
@@ -20,46 +33,67 @@ public partial class RecordsPanel : UserControl
         AppTheme.StyleSecondaryButton(deleteButton);
         deleteButton.ForeColor = Color.FromArgb(183, 65, 77);
         AppTheme.StyleGrid(recordsGrid);
+        recordsGrid.AutoGenerateColumns = false;
+        recordsGrid.DataSource = bindingSource;
+        searchTextBox.PlaceholderText = "Search records...";
+        recordsGrid.AccessibleName = "Records";
+        searchDelay.Tick += (_, _) =>
+        {
+            searchDelay.Stop();
+            RaiseFiltersChanged();
+        };
+        Disposed += (_, _) =>
+        {
+            searchDelay.Dispose();
+            bindingSource.Dispose();
+        };
         tablePanel.SizeChanged += (_, _) => tablePanel.Invalidate(true);
         groupComboBox.SizeChanged += (_, _) => groupComboBox.Invalidate();
         statusComboBox.SizeChanged += (_, _) => statusComboBox.Invalidate();
     }
 
-    public string[]? SelectedRecord => recordsGrid.CurrentRow is { Visible: true } row
-        ? row.Cells.Cast<DataGridViewCell>().Select(cell => cell.Value?.ToString() ?? "").ToArray()
-        : null;
+    public string SearchText => searchTextBox.Text.Trim();
+    public string? GroupFilter => groupComboBox.SelectedIndex > 0 ? groupComboBox.Text : null;
+    public string? StatusFilter => statusComboBox.SelectedIndex > 0 ? statusComboBox.Text : null;
 
-    public void Configure(string title, string description, string addText, string[] headers, string[][] rows)
+    /// <summary>The DataRowView behind the selected grid row.</summary>
+    internal DataRowView? SelectedRow => recordsGrid.CurrentRow is { Visible: true } row ? row.DataBoundItem as DataRowView : null;
+
+    /// <summary>Primary key of the selected record, used for update and delete.</summary>
+    internal int? SelectedId => SelectedRow is { } row && row[keyField] is int id ? id : null;
+
+    internal void Configure(string title, string description, string addText, string primaryKey, params GridColumn[] columns)
     {
         headingLabel.Text = title;
         descriptionLabel.Text = description;
         addButton.Text = addText;
         addButton.Visible = addText.Length > 0;
         tableTitle = title;
+        keyField = primaryKey;
         recordsGrid.Columns.Clear();
-        for (var index = 0; index < headers.Length; index++)
-            recordsGrid.Columns.Add($"Column{index}", headers[index]);
-        foreach (var row in rows)
-            recordsGrid.Rows.Add(row.Cast<object>().ToArray());
+        foreach (var column in columns)
+        {
+            var gridColumn = new DataGridViewTextBoxColumn
+            {
+                Name = column.Field, DataPropertyName = column.Field, HeaderText = column.Header,
+                FillWeight = column.Weight, SortMode = DataGridViewColumnSortMode.Automatic
+            };
+            if (column.Format is not null)
+                gridColumn.DefaultCellStyle.Format = column.Format;
+            recordsGrid.Columns.Add(gridColumn);
+        }
         recordsGrid.AccessibleName = title;
-        groupComboBox.Items.Add("All categories");
-        groupComboBox.SelectedIndex = 0;
-        statusComboBox.Items.Add("All statuses");
-        statusComboBox.SelectedIndex = 0;
-        SetColumnWidths(Enumerable.Repeat(100F, headers.Length).ToArray());
+        SetStatusFilter();
     }
 
-    public void ReplaceRows(string[][] rows)
+    /// <summary>Binds the rows returned by SqlDataAdapter.Fill to the grid.</summary>
+    internal void BindTable(DataTable table)
     {
-        previewLabel.Text = "Local MongoDB records";
-        var group = groupComboBox.Text;
-        recordsGrid.Rows.Clear();
-        foreach (var row in rows)
-            recordsGrid.Rows.Add(row.Cast<object>().ToArray());
-        SetGroupFilter(groupLabel.Text, groupColumn);
-        if (groupComboBox.Items.Contains(group))
-            groupComboBox.SelectedItem = group;
-        Filters_Changed(this, EventArgs.Empty);
+        bindingSource.DataSource = table;
+        previewLabel.Text = "SQL Server records";
+        countLabel.Text = table.Rows.Count == 1 ? "1 record" : $"{table.Rows.Count} records";
+        tableTitleLabel.Text = table.Rows.Count == 0 ? "No records match these filters" : tableTitle;
+        UpdateActions();
     }
 
     internal void SetNotice(string text) => previewLabel.Text = text;
@@ -71,30 +105,49 @@ public partial class RecordsPanel : UserControl
         deleteButton.Visible &= allowed;
     }
 
-    public void SetColumnWidths(params float[] weights)
+    internal void SetGroupLabel(string label, string allText)
     {
-        for (var index = 0; index < Math.Min(weights.Length, recordsGrid.Columns.Count); index++)
-            recordsGrid.Columns[index].FillWeight = weights[index];
-    }
-
-    public void SetGroupFilter(string label, int column)
-    {
-        groupColumn = column;
         groupLabel.Text = label;
         groupComboBox.AccessibleName = $"{label} filter";
-        groupComboBox.Items.Clear();
-        groupComboBox.Items.Add(label == "Nationality" ? "All nationalities" : $"All {label.ToLowerInvariant()}s");
-        groupComboBox.Items.AddRange(recordsGrid.Rows.Cast<DataGridViewRow>()
-            .Select(row => row.Cells[column].Value?.ToString() ?? "").Distinct().Order().Cast<object>().ToArray());
-        groupComboBox.SelectedIndex = 0;
+        allGroupsText = allText;
+        SetGroupOptions([]);
+    }
+
+    /// <summary>Fills the group filter from a SELECT DISTINCT query and keeps the current choice if it still exists.</summary>
+    internal void SetGroupOptions(IEnumerable<string> values)
+    {
+        suppressFilterEvents = true;
+        try
+        {
+            var current = GroupFilter;
+            groupComboBox.Items.Clear();
+            groupComboBox.Items.Add(allGroupsText);
+            groupComboBox.Items.AddRange(values.Cast<object>().ToArray());
+            if (current is not null && groupComboBox.Items.Contains(current))
+                groupComboBox.SelectedItem = current;
+            else
+                groupComboBox.SelectedIndex = 0;
+        }
+        finally
+        {
+            suppressFilterEvents = false;
+        }
     }
 
     public void SetStatusFilter(params string[] statuses)
     {
-        statusComboBox.Items.Clear();
-        statusComboBox.Items.Add("All statuses");
-        statusComboBox.Items.AddRange(statuses);
-        statusComboBox.SelectedIndex = 0;
+        suppressFilterEvents = true;
+        try
+        {
+            statusComboBox.Items.Clear();
+            statusComboBox.Items.Add("All statuses");
+            statusComboBox.Items.AddRange(statuses);
+            statusComboBox.SelectedIndex = 0;
+        }
+        finally
+        {
+            suppressFilterEvents = false;
+        }
     }
 
     public void SetActions(bool edit, bool delete)
@@ -134,28 +187,31 @@ public partial class RecordsPanel : UserControl
 
     private void Filters_Changed(object? sender, EventArgs e)
     {
-        if (recordsGrid.Columns.Count == 0)
+        if (suppressFilterEvents)
             return;
-        var search = searchTextBox.Text.Trim();
-        recordsGrid.CurrentCell = null;
-        foreach (DataGridViewRow row in recordsGrid.Rows)
-        {
-            row.Visible = row.Cells.Cast<DataGridViewCell>()
-                .Any(cell => (cell.Value?.ToString() ?? "").Contains(search, StringComparison.OrdinalIgnoreCase))
-                && (groupComboBox.SelectedIndex <= 0 || row.Cells[groupColumn].Value?.ToString() == groupComboBox.Text)
-                && (statusComboBox.SelectedIndex <= 0 || row.Cells[row.Cells.Count - 1].Value?.ToString() == statusComboBox.Text);
-        }
-        var visibleRows = recordsGrid.Rows.Cast<DataGridViewRow>().Where(row => row.Visible).ToList();
-        if (visibleRows.Count > 0)
-            recordsGrid.CurrentCell = visibleRows[0].Cells[0];
-        countLabel.Text = $"{visibleRows.Count} of {recordsGrid.Rows.Count} records";
-        tableTitleLabel.Text = visibleRows.Count == 0 ? "No records match these filters" : tableTitle;
-        UpdateActions();
+        searchDelay.Stop();
+        if (sender == searchTextBox)
+            searchDelay.Start(); // wait until the user stops typing before querying the database
+        else
+            RaiseFiltersChanged();
+    }
+
+    private async void RaiseFiltersChanged()
+    {
+        if (FiltersChangedAsync is null || IsDisposed)
+            return;
+        Control? focused = searchTextBox.Focused ? searchTextBox
+            : groupComboBox.Focused ? groupComboBox
+            : statusComboBox.Focused ? statusComboBox : null;
+        await FiltersChangedAsync();
+        // The page is disabled while it queries; give focus back so typing can continue.
+        if (focused is { IsDisposed: false, CanFocus: true })
+            focused.Focus();
     }
 
     private void UpdateActions()
     {
-        var selected = SelectedRecord is not null;
+        var selected = SelectedRow is not null;
         viewDetailsButton.Enabled = selected;
         editButton.Enabled = selected;
         deleteButton.Enabled = selected;
@@ -175,7 +231,7 @@ public partial class RecordsPanel : UserControl
 
     private void RecordsGrid_CellFormatting(object? sender, DataGridViewCellFormattingEventArgs e)
     {
-        if (e.ColumnIndex != recordsGrid.Columns.Count - 1 || e.CellStyle is null)
+        if (e.ColumnIndex < 0 || recordsGrid.Columns[e.ColumnIndex].DataPropertyName != "Status" || e.CellStyle is null)
             return;
         e.CellStyle.ForeColor = e.Value?.ToString() switch
         {
@@ -195,4 +251,3 @@ public partial class RecordsPanel : UserControl
         e.Graphics.DrawRectangle(border, 0, 0, panel.Width - 1, panel.Height - 1);
     }
 }
-

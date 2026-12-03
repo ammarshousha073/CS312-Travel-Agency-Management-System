@@ -1,4 +1,4 @@
-using MongoDB.Bson;
+using System.Data;
 using TravelAgencyManagementSystem.Data;
 using TravelAgencyManagementSystem.Forms;
 
@@ -7,20 +7,31 @@ namespace TravelAgencyManagementSystem.UserControls;
 public partial class BookingsControl : UserControl
 {
     private Account? account;
-    private List<BookingRow> rows = [];
-    private BookingRow? Selected => rows.Find(row => row.Booking.BookingNumber == recordsPanel.SelectedRecord?[0]);
     internal event EventHandler? ReservationsChanged;
 
     public BookingsControl()
     {
         InitializeComponent();
         recordsPanel.Configure("Bookings at a glance", "Review reservations and connect travelers with their next trip.", "+  Create booking",
-            ["Booking ID", "Client", "Destination", "Booking date", "Travelers", "Total (EGP)", "Paid (EGP)", "Due (EGP)", "Status"], []);
-        recordsPanel.SetColumnWidths(155, 105, 105, 90, 65, 85, 85, 85, 75);
-        recordsPanel.SetGroupFilter("Destination", 2);
+            "BookingId",
+            new GridColumn("BookingNumber", "Booking ID", 95),
+            new GridColumn("Client", "Client", 120),
+            new GridColumn("Destination", "Destination", 115),
+            new GridColumn("BookingDate", "Booking date", 95, "dd MMM yyyy"),
+            new GridColumn("Travelers", "Travelers", 65),
+            new GridColumn("TotalAmount", "Total (EGP)", 90, "N2"),
+            new GridColumn("PaidAmount", "Paid (EGP)", 90, "N2"),
+            new GridColumn("RemainingAmount", "Due (EGP)", 90, "N2"),
+            new GridColumn("Status", "Status", 80));
+        recordsPanel.SetGroupLabel("Destination", "All destinations");
         recordsPanel.SetStatusFilter("Confirmed", "Pending", "Cancelled");
         recordsPanel.SetActions(false, true);
         recordsPanel.SetDeleteText("Cancel booking");
+        recordsPanel.FiltersChangedAsync = async () =>
+        {
+            if (account is { } actor)
+                await RefreshAsync(actor);
+        };
         recordsPanel.AddRequested += async (_, _) => await CreateAsync();
         recordsPanel.DeleteRequested += async (_, _) => await CancelAsync();
         recordsPanel.DetailsRequested += (_, _) => ShowDetails();
@@ -30,16 +41,11 @@ public partial class BookingsControl : UserControl
     {
         account = actor;
         recordsPanel.SetWriteAccess(actor.Role is "Administrator" or "Agent");
-        var snapshot = await AgencyStore.Current.LoadReservationsAsync();
-        if (IsDisposed)
-            return;
-        rows = snapshot.Bookings;
-        recordsPanel.ReplaceRows(rows.Select(row => new[]
-        {
-            row.Booking.BookingNumber, row.Client, row.Destination, row.Booking.BookingDate.ToString("dd MMM yyyy"),
-            row.Booking.Travelers.ToString(), row.Booking.TotalAmount.ToString("N2"), row.Booking.PaidAmount.ToString("N2"),
-            row.Booking.RemainingAmount.ToString("N2"), row.Booking.Status
-        }).ToArray());
+        recordsPanel.SetGroupOptions(await AgencyStore.Current.LoadDestinationsAsync());
+        var table = await AgencyStore.Current.SearchBookingsAsync(
+            recordsPanel.SearchText, recordsPanel.GroupFilter, recordsPanel.StatusFilter);
+        if (!IsDisposed)
+            recordsPanel.BindTable(table);
     });
 
     private async Task CreateAsync()
@@ -50,12 +56,8 @@ public partial class BookingsControl : UserControl
         List<Trip> trips = [];
         if (!await UiOperation.RunAsync(this, async () =>
         {
-            var clientTask = AgencyStore.Current.LoadClientsAsync();
-            var tripTask = AgencyStore.Current.LoadTripsAsync();
-            await Task.WhenAll(clientTask, tripTask);
-            clients = (await clientTask).Where(client => client.Status == "Active").ToList();
-            trips = (await tripTask).Where(trip => trip.Status == "Open" && trip.AvailableSeats > 0 &&
-                trip.DepartureDate.Date >= DateTime.Today).ToList();
+            clients = await AgencyStore.Current.LoadActiveClientsAsync();
+            trips = await AgencyStore.Current.LoadBookableTripsAsync();
         }) || IsDisposed)
             return;
 
@@ -69,8 +71,9 @@ public partial class BookingsControl : UserControl
         var trip = RecordDialog.ChoiceInput("", trips.Select(item =>
             $"{item.Destination} · {item.DepartureDate:dd MMM yyyy} · {item.AvailableSeats} seats").ToArray());
         var date = new DateTimePicker { Format = DateTimePickerFormat.Short };
-        var travelers = new NumericUpDown { Minimum = 1, Maximum = int.MaxValue, Value = 1 };
+        var travelers = new NumericUpDown { Minimum = 1, Maximum = 1000, Value = 1 };
         var requests = RecordDialog.TextInput();
+        requests.MaxLength = 500;
         var total = RecordDialog.TextInput();
         total.ReadOnly = true;
         void UpdateTotal() => total.Text = (trips[trip.SelectedIndex].Price * travelers.Value).ToString("N2");
@@ -78,24 +81,43 @@ public partial class BookingsControl : UserControl
         travelers.ValueChanged += (_, _) => UpdateTotal();
         UpdateTotal();
 
-        var requestId = ObjectId.GenerateNewId();
+        var bookingNumber = "";
         using var dialog = new RecordDialog("Create booking", "Select a client and departure", false,
             ("Client", client), ("Trip", trip), ("Booking date", date), ("Travelers", travelers),
             ("Estimated total (EGP)", total), ("Special requests", requests));
-        dialog.SaveAsync = () => AgencyStore.Current.CreateBookingAsync(actor.Id, requestId,
-            clients[client.SelectedIndex].Id, trips[trip.SelectedIndex].Id, date.Value, (int)travelers.Value, requests.Text);
+        dialog.SaveAsync = async () =>
+        {
+            // Validate in the form before any database command runs.
+            var selectedTrip = trips[trip.SelectedIndex];
+            if (travelers.Value > selectedTrip.AvailableSeats)
+                throw new ArgumentException($"Only {selectedTrip.AvailableSeats} seat(s) are available on this trip.");
+            if (date.Value.Date > selectedTrip.DepartureDate.Date)
+                throw new ArgumentException("The booking date must be on or before departure.");
+            bookingNumber = await AgencyStore.Current.CreateBookingAsync(actor.Id, clients[client.SelectedIndex].Id,
+                selectedTrip.Id, date.Value, (int)travelers.Value, requests.Text);
+        };
         if (dialog.ShowDialog(this) == DialogResult.OK)
+        {
+            MessageBox.Show(this, $"Booking {bookingNumber} was created and the seats were reserved.", "Create booking",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
             await AfterWriteAsync(actor);
+        }
     }
 
     private async Task CancelAsync()
     {
-        if (account is not { } actor || Selected is not { } row || row.Booking.Status == "Cancelled")
+        if (account is not { } actor || recordsPanel.SelectedRow is not { } row || recordsPanel.SelectedId is not { } id)
             return;
-        if (MessageBox.Show(this, $"Cancel {row.Booking.BookingNumber} and release its seats?",
+        if ((string)row["Status"] == "Cancelled")
+        {
+            MessageBox.Show(this, "This booking is already cancelled.", "Cancel booking");
+            return;
+        }
+        if (MessageBox.Show(this, $"Cancel {row["BookingNumber"]} and release its seats?\n\n" +
+                "The booking stays in the history with the status Cancelled.",
             "Cancel booking", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
             return;
-        if (await UiOperation.RunAsync(this, () => AgencyStore.Current.CancelBookingAsync(actor.Id, row.Booking.Id)))
+        if (await UiOperation.RunAsync(this, () => AgencyStore.Current.CancelBookingAsync(actor.Id, id)))
             await AfterWriteAsync(actor);
     }
 
@@ -108,20 +130,22 @@ public partial class BookingsControl : UserControl
 
     private void ShowDetails()
     {
-        if (Selected is not { } row)
+        if (recordsPanel.SelectedRow is not { } row)
             return;
-        var booking = row.Booking;
-        using var dialog = new RecordDialog("Booking details", booking.BookingNumber, true,
-            ("Client", RecordDialog.TextInput(row.Client)), ("Destination", RecordDialog.TextInput(row.Destination)),
-            ("Booking date", RecordDialog.TextInput(booking.BookingDate.ToString("dd MMM yyyy"))),
-            ("Departure", RecordDialog.TextInput(row.Departure?.ToString("dd MMM yyyy") ?? "Unknown")),
-            ("Travelers", RecordDialog.TextInput(booking.Travelers.ToString())),
-            ("Booking status", RecordDialog.TextInput(booking.Status)),
-            ("Total (EGP)", RecordDialog.TextInput(booking.TotalAmount.ToString("N2"))),
-            ("Paid (EGP)", RecordDialog.TextInput(booking.PaidAmount.ToString("N2"))),
-            ("Remaining (EGP)", RecordDialog.TextInput(booking.RemainingAmount.ToString("N2"))),
-            ("Payment status", RecordDialog.TextInput(booking.PaymentStatus)),
-            ("Special requests", RecordDialog.TextInput(booking.SpecialRequests)));
+        // SpecialRequests is NULL in the database when empty; DataTable stores it as DBNull.Value.
+        var requests = row["SpecialRequests"] is DBNull ? "" : (string)row["SpecialRequests"];
+        using var dialog = new RecordDialog("Booking details", (string)row["BookingNumber"], true,
+            ("Client", RecordDialog.TextInput((string)row["Client"])),
+            ("Destination", RecordDialog.TextInput((string)row["Destination"])),
+            ("Booking date", RecordDialog.TextInput(((DateTime)row["BookingDate"]).ToString("dd MMM yyyy"))),
+            ("Departure", RecordDialog.TextInput(((DateTime)row["DepartureDate"]).ToString("dd MMM yyyy"))),
+            ("Travelers", RecordDialog.TextInput(row["Travelers"].ToString()!)),
+            ("Booking status", RecordDialog.TextInput((string)row["Status"])),
+            ("Total (EGP)", RecordDialog.TextInput(((decimal)row["TotalAmount"]).ToString("N2"))),
+            ("Paid (EGP)", RecordDialog.TextInput(((decimal)row["PaidAmount"]).ToString("N2"))),
+            ("Remaining (EGP)", RecordDialog.TextInput(((decimal)row["RemainingAmount"]).ToString("N2"))),
+            ("Payment status", RecordDialog.TextInput((string)row["PaymentStatus"])),
+            ("Special requests", RecordDialog.TextInput(requests)));
         dialog.ShowDialog(this);
     }
 }
