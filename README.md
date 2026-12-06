@@ -1,6 +1,6 @@
 # Travel Agency Management System
 
-CS312 – Modern Development Tools. This Windows desktop application manages trips, clients, bookings, payments, accounts, and operating reports.
+CS312 – Modern Development Tools. This Windows desktop application manages trips, clients, bookings, payments, accounts, and operating reports. The solution now has three applications that share one SQL Server database: the **management application**, a **Reception TCP Server** and a **Reception TCP Client** (multithreading, asynchronous programming and network module).
 
 ## Requirements
 
@@ -30,7 +30,7 @@ dotnet build TravelAgencyManagementSystem.sln -c Release --no-restore
 dotnet run --project TravelAgencyManagementSystem/TravelAgencyManagementSystem.csproj -c Release --no-build
 ```
 
-In Visual Studio, open the root solution and run the Windows Forms project. On an empty Users table, select **Sign in** to create the first administrator, then sign in with the credentials you chose. Passwords must be 12–256 characters and are stored as salted PBKDF2-SHA256 hashes. The sample script creates no accounts.
+In Visual Studio, open the root solution. To run all three applications together, right-click the solution, choose **Configure Startup Projects**, select **Multiple startup projects**, and set `TravelAgencyManagementSystem`, `TravelAgency.Server` and `TravelAgency.Client` to **Start**. The Client project can be started more than once (right-click it, **Debug > Start New Instance**) to test several clients. On an empty Users table, select **Sign in** to create the first administrator, then sign in with the credentials you chose. Passwords must be 12–256 characters and are stored as salted PBKDF2-SHA256 hashes. The sample script creates no accounts.
 
 ## Data model and access
 
@@ -49,6 +49,51 @@ The `Database` directory owns setup. In the application, `Forms` and `UserContro
 - **Transactions.** Booking creation and seat updates, cancellation and seat restoration, and payment and balance updates run in SQL transactions. A failed operation rolls back the related writes.
 - **Reports.** The dashboard and date-range report use SQL aggregates. Booking counts and destination rankings cover all bookings in scope, including cancelled bookings. Revenue uses recorded payments.
 - **Validation.** The application checks required input, field formats, roles, dates, capacity and balances. SQL constraints enforce key relationships and uniqueness. The UI maps connection, constraint and validation errors to user messages.
+
+## Multithreading and asynchronous programming
+
+The management application has a **Data Tools** page (`UserControls/DataToolsControl.cs`, data code in `Data/DataTransferService.cs`):
+
+- **Export to CSV** (Bookings, Payments or Clients) streams rows with `SqlDataReader.ReadAsync` and writes them with `StreamWriter.WriteLineAsync`.
+- **Import clients from CSV** validates every row and inserts the rows in one SQL transaction. A duplicate email is skipped, an invalid row is counted and ignored, and a cancel or failure rolls everything back. Use `Database/SampleClientsImport.csv` (2,000 valid rows, one duplicate and two invalid rows) to try it.
+- **Booking analysis on a dedicated Thread** (`Data/BookingAnalysisService.cs`): **Analyze bookings** creates a worker with `new Thread(...)` (`IsBackground = true`) and calls `Start()`. The thread reads every booking with blocking ADO.NET calls and totals bookings, cancellations, travelers, booked, collected and outstanding amounts per destination. A `TaskCompletionSource` hands the result back so the button handler can `await` it, and the results fill a `DataGridView`. Cancel also cancels the running SQL command.
+- Export and import run through `Task.Run` and `async/await`. All three operations leave the window free to move, resize and navigate while they run.
+- **Progress:** `Progress<TransferProgress>` updates a `ProgressBar`, a percentage and a status label from real row counts. States shown: Ready, Processing, Cancelling, Completed, Cancelled, Failed.
+- **Cancellation:** the Cancel button calls `CancellationTokenSource.Cancel()`; the code uses `ThrowIfCancellationRequested`, handles `OperationCanceledException` separately from errors, deletes a half-written export file, rolls back an import, and re-enables the buttons so the operation can be started again.
+- **Thread safety:** UI changes from other threads go through `InvokeRequired`, `Invoke` and `BeginInvoke`; the shared "an operation is running" flag is protected with `lock`.
+- **Exceptions:** `try/catch/finally` everywhere; errors are logged and shown, never swallowed.
+
+## Network module (TCP Client/Server)
+
+| Project | Role |
+|---|---|
+| `TravelAgency.Network` | Shared library: `NetMessage`, message types and `MessageFramer` (4-byte length prefix + UTF-8 JSON, so message boundaries survive the TCP byte stream). |
+| `TravelAgency.Server` | Reception server (WinForms). Uses `TcpListener`, `AcceptTcpClientAsync`, one Task per client, and the same ADO.NET data layer and database as the management application. |
+| `TravelAgency.Client` | Reception client (WinForms). Uses `TcpClient`, `ConnectAsync`, `GetStream`, `ReadAsync`/`WriteAsync` in a continuous receive loop. |
+
+**Feature:** a reception desk (client) signs in with an account from the Users table, lists bookable trips with live seat counts, checks the availability of a trip and requests a booking. The server runs the same transactional `CreateBookingAsync` used by the desktop application, replies with the booking number, and **broadcasts a seat-count notification** to every connected client, whose trip grid refreshes automatically. Clients can also send a message to the other clients, use an echo test, and receive announcements broadcast by the server operator.
+
+### Start the server and connect a client
+
+1. Set up the database and create an administrator (see above). An account with the role Administrator or Agent can book; Accountant and Viewer accounts can sign in and look but not book.
+2. Start `TravelAgency.Server`. The default listen address is `127.0.0.1` and the port is `5050`. Click **Start server**.
+3. Start `TravelAgency.Client` (start it twice to test two clients). Enter the server address `127.0.0.1` and port `5050`, click **Connect**, sign in, and use **Refresh trips**, **Check availability**, **Request booking** and the message buttons.
+4. To test on two computers on the same network, start the server with the listen address `0.0.0.0`, allow the port in Windows Firewall, and enter the server computer's LAN IP address in the client.
+
+Notes: passwords are sent over plain TCP, as taught in the labs, so use this only on a trusted network; a real deployment would add TLS (`SslStream`). The server needs the same `TravelAgencyDB` connection string as the management application (`TravelAgency.Server/App.config`).
+
+### Implemented network features
+
+- Multi-client server: each client is handled by an independent Task; the connected-client list, task list and counters are protected by `lock`; each client has a `SemaphoreSlim` write lock so concurrent writes cannot interleave frames.
+- Bidirectional continuous communication: request/reply (matched by `RequestId`) plus server pushes (notification, broadcast, chat, shutdown notice) on one open connection.
+- Responsive GUIs: every network call is `async`; background events reach the UI through `BeginInvoke`.
+- Server GUI: start/stop, address and port, connected clients (with signed-in user), activity log, broadcast, disconnect a selected client, message counters.
+- Client GUI: address and port, connect/disconnect (disconnect also cancels a pending connect), sign in, trips grid, booking, messages, communication history, controls enabled by connection state.
+- Validation before any network call (empty or invalid address, invalid port, empty message, not connected, already connected, server already running).
+- Error handling: refused connection, wrong address, timeout, port in use, lost connection, server shutdown with clients connected, invalid frames; the GUI returns to a usable state after each.
+- Graceful shutdown: the server tells clients it is stopping, cancels the receive loops, stops the listener and closes the sockets; closing either window releases its connections. The server can be restarted and clients can reconnect.
+
+See `NETWORK_TESTING.md` for the manual test checklist.
 
 ## Troubleshooting and verification
 

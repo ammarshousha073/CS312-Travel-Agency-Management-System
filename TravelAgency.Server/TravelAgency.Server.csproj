@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>TravelAgency.Server</RootNamespace>
+    <AssemblyName>TravelAgency.Server</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The server reuses the application's ADO.NET data layer (same database, same business rules). -->
+    <Compile Include="..\TravelAgencyManagementSystem\Data\*.cs" LinkBase="Data" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TravelAgency.Network\TravelAgency.Network.csproj" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="5.2.2" />
+    <PackageReference Include="System.Configuration.ConfigurationManager" Version="8.0.1" />
+  </ItemGroup>
+
+</Project>

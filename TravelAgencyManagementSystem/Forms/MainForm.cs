@@ -20,14 +20,14 @@ public partial class MainForm : Form
 
     private void AddNavigation()
     {
-        string[] sections = ["Dashboard", "Trips", "Clients", "Bookings", "Payments", "Reports", "Users"];
-        string[] symbols = ["\uE80F", "\uE709", "\uE716", "\uE8F1", "\uE8C7", "\uE9D9", "\uE77B"];
+        string[] sections = ["Dashboard", "Trips", "Clients", "Bookings", "Payments", "Reports", "Data Tools", "Users"];
+        string[] symbols = ["\uE80F", "\uE709", "\uE716", "\uE8F1", "\uE8C7", "\uE9D9", "\uE896", "\uE77B"];
 
         for (var index = 0; index < sections.Length; index++)
         {
             var item = new Button
             {
-                Name = $"{sections[index].ToLowerInvariant()}NavigationButton",
+                Name = $"{sections[index].Replace(" ", "").ToLowerInvariant()}NavigationButton",
                 Text = sections[index],
                 Tag = sections[index],
                 Width = 188,
@@ -95,6 +95,7 @@ public partial class MainForm : Form
                 "Bookings" => new BookingsControl(),
                 "Payments" => new PaymentsControl(),
                 "Reports" => new ReportsControl(),
+                "Data Tools" => new DataToolsControl(),
                 "Users" => new UsersControl(),
                 _ => dashboardControl
             };
@@ -133,6 +134,8 @@ public partial class MainForm : Form
                 await payments.RefreshAsync(account);
             if (page is ReportsControl reports)
                 await reports.RefreshAsync();
+            if (page is DataToolsControl dataTools)
+                dataTools.Configure(account);
             if (page is UsersControl users)
                 await users.RefreshAsync(account);
         }
