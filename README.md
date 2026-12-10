@@ -98,3 +98,7 @@ See `NETWORK_TESTING.md` for the manual test checklist.
 ## Troubleshooting and verification
 
 If the application cannot connect, check the SQL Server service, instance name, Windows login permissions and database name. If it reports missing tables, run setup on the configured instance using the order above. If setup reports existing tables, verify the existing schema before continuing. For details of the Release build, isolated SQL tests, application tests and remaining checks, see [TEST_REPORT.md](TEST_REPORT.md).
+
+## Team
+
+CS312 – Modern Development Tools, Group 41.
