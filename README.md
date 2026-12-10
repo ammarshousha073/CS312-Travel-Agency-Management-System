@@ -102,3 +102,5 @@ If the application cannot connect, check the SQL Server service, instance name, 
 ## Team
 
 CS312 – Modern Development Tools, Group 41.
+
+Project documentation: [docs/Travel_Agency_Documentation.docx](docs/Travel_Agency_Documentation.docx)
