@@ -2,6 +2,61 @@
 
 CS312 – Modern Development Tools. This Windows desktop application manages trips, clients, bookings, payments, accounts, and operating reports. The solution now has three applications that share one SQL Server database: the **management application**, a **Reception TCP Server** and a **Reception TCP Client** (multithreading, asynchronous programming and network module).
 
+## Problem definition
+
+Small travel agencies often manage trips, clients, reservations and payments with paper forms and spreadsheets. This leads to double-booked seats, unclear remaining balances, slow reporting, and no way for front-desk staff on other computers to see live seat availability. This project replaces that with one desktop system on one SQL Server database, plus a reception client/server module so several desks can book over the network and see seat changes immediately.
+
+## Project objectives
+
+- Manage trips, clients, bookings and payments from one application.
+- Keep data consistent: seat counts and balances always match bookings and payments (SQL transactions).
+- Give each user role only the actions it needs.
+- Provide live statistics, date-range reports and charts.
+- Keep the interface responsive during long operations (CSV import/export, booking analysis) with progress and cancellation.
+- Let several reception desks connect over TCP, book trips, and receive live seat updates.
+
+## Target users and main actors
+
+| Actor | What they do |
+|---|---|
+| Administrator | Full access, including managing user accounts and roles. |
+| Agent | Manages trips, clients and bookings; uses the reception client to book. |
+| Accountant | Registers payments; views records and reports. |
+| Viewer | Read-only access to records and reports. |
+| Reception desk (TCP client) | Signs in from another computer, checks availability, requests bookings, receives seat notifications. |
+| Server operator | Starts/stops the reception server, monitors connected clients and logs, broadcasts announcements. |
+
+## Main functional requirements
+
+1. Sign in with hashed passwords; create the first administrator on an empty database.
+2. Create, read, update, search and filter trips and clients; deactivate or delete records safely.
+3. Create bookings that reserve seats, and cancel bookings that restore seats, inside SQL transactions.
+4. Register payments that update the booking balance in the same transaction.
+5. Show a dashboard and date-range reports with GDI+ charts (revenue, booking activity, top destinations).
+6. Manage user accounts and roles (administrators only).
+7. Export tables to CSV, import clients from CSV, and analyze bookings in the background with progress, cancellation and error handling.
+8. Run a TCP reception server that serves at least two clients at once, handles booking requests, and broadcasts seat updates, echo, chat and announcements.
+
+## Main modules and features
+
+| Module | Screens / projects | Features |
+|---|---|---|
+| Authentication & users | LoginForm, UsersControl | PBKDF2-SHA256 password hashing, first-admin setup, roles and active status |
+| Dashboard | DashboardControl, MetricCard, RevenueChart | Totals, recent bookings, revenue chart (GDI+) |
+| Trips & clients | TripsControl, ClientsControl, RecordsPanel, dialogs | CRUD, parameterized search and filters, DataGridView binding, validation |
+| Bookings & payments | BookingsControl, PaymentsControl, ReservationService | Transactional booking, cancellation and payment |
+| Reports | ReportsControl, BookingsChart, ReportService | Date-range statistics and charts |
+| Data Tools | DataToolsControl, DataTransferService, BookingAnalysisService | Async CSV export/import, dedicated worker Thread, progress, cancellation |
+| Network | TravelAgency.Server, TravelAgency.Client, TravelAgency.Network | TCP client/server, framing, multi-client, broadcast, graceful shutdown |
+
+## Technologies used
+
+- C# and .NET 8 (Windows Forms, GDI+)
+- SQL Server Express with ADO.NET (`Microsoft.Data.SqlClient`)
+- Tasks, `async`/`await`, `Thread`, `CancellationToken`, `IProgress<T>`, `lock`, `SemaphoreSlim`
+- `TcpListener`, `TcpClient`, `NetworkStream`, UTF-8 JSON messages
+- Visual Studio 2022, Git and GitHub
+
 ## Requirements
 
 - Windows with the .NET 8 Desktop Runtime.
